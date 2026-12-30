@@ -18,6 +18,7 @@ package vfs
 
 import (
 	"math/rand"
+	"os"
 	"runtime"
 	"sync"
 	"syscall"
@@ -77,6 +78,7 @@ type sliceWriter struct {
 	soff    uint32
 	slen    uint32
 	writer  chunk.Writer
+	parts   []meta.SliceWrite // packed, in increasing file offset order
 	freezed bool
 	done    bool
 	err     syscall.Errno
@@ -193,6 +195,11 @@ func (c *chunkWriter) findWritableSlice(pos uint32, size uint32) *sliceWriter {
 	blockSize := uint32(c.file.w.blockSize)
 	for i := range c.slices {
 		s := c.slices[len(c.slices)-1-i]
+		if len(s.parts) != 0 {
+			// Packed offsets are physical. Never overwrite a packed slice
+			// through the contiguous writer or search behind it.
+			return nil
+		}
 		if !s.freezed {
 			flushoff := s.slen / blockSize * blockSize
 			if pos >= s.off+flushoff && pos <= s.off+s.slen {
@@ -209,6 +216,32 @@ func (c *chunkWriter) findWritableSlice(pos uint32, size uint32) *sliceWriter {
 		}
 	}
 	return nil
+}
+
+const (
+	maxBatchWrites = 32
+	maxBatchBytes  = 256 << 10
+)
+
+// readyBatch consumes only an already uploaded prefix in commit order.
+// Never wait for another upload or combine dependencies or file growth.
+func (c *chunkWriter) readyBatch() []meta.SliceWrite {
+	var writes []meta.SliceWrite
+	var end, total uint32
+	for _, s := range c.slices {
+		if !s.done || s.err != 0 || len(s.parts) != 0 || s.growing || s.dep != nil || s.off < end ||
+			len(writes) == maxBatchWrites || s.slen > maxBatchBytes-total {
+			break
+		}
+		writes = append(writes, meta.SliceWrite{Pos: s.off, Slice: s.mapping()})
+		total += s.slen
+		end = s.off + s.slen
+	}
+	return writes
+}
+
+func (s *sliceWriter) mapping() meta.Slice {
+	return meta.Slice{Id: s.id, Size: s.length, Off: s.soff, Len: s.slen}
 }
 
 func (c *chunkWriter) commitThread() {
@@ -229,32 +262,53 @@ func (c *chunkWriter) commitThread() {
 			f.commitcond.WaitWithTimeout(time.Millisecond * 100)
 		}
 		err := s.err
+		n := 1
+		var batch []meta.SliceWrite
+		if len(s.parts) != 0 {
+			batch = s.parts
+			for i := range batch {
+				batch[i].Id, batch[i].Size = s.id, s.length
+			}
+		} else if f.w.batch != nil && len(c.slices) > 1 {
+			batch = c.readyBatch()
+			n = max(1, len(batch))
+		}
+		tail := c.slices[n-1]
+		mtime := tail.lastMod
 		f.Unlock()
 
 		if err == 0 {
-			var ss = meta.Slice{Id: s.id, Size: s.length, Off: s.soff, Len: s.slen}
-			err = f.w.m.Write(meta.Background(), f.inode, c.indx, s.off, ss, s.lastMod)
-			f.w.reader.Invalidate(f.inode, uint64(c.indx)*meta.ChunkSize+uint64(s.off), uint64(ss.Len))
+			if len(batch) > 1 {
+				err = f.w.batch.WriteBatch(meta.Background(), f.inode, c.indx, batch, mtime)
+			} else {
+				err = f.w.m.Write(meta.Background(), f.inode, c.indx, s.off, s.mapping(), mtime)
+			}
+			f.w.reader.Invalidate(f.inode, uint64(c.indx)*meta.ChunkSize+uint64(s.off), uint64(tail.end()-s.off))
 		}
 
 		f.Lock()
 		if err != 0 {
+			// An ambiguous database failure must never remove a potentially
+			// committed object or cause individual replays of this batch.
 			if err == syscall.ENOENT || err == syscall.ENOSPC || err == syscall.EDQUOT {
-				go func(id uint64, length int) {
-					_ = f.w.store.Remove(id, length)
-				}(s.id, int(s.length))
+				for _, part := range c.slices[:n] {
+					go func(id uint64, length int) {
+						_ = f.w.store.Remove(id, length)
+					}(part.id, int(part.length))
+				}
 			} else {
-				logger.Warnf("write inode:%d error: %s", f.inode, err)
 				err = syscall.EIO
 			}
 			f.err = err
 			logger.Errorf("write inode:%d indx:%d %s", f.inode, c.indx, err)
 		}
-		s.committed = true
-		if s.growing {
-			f.commitcond.Broadcast()
+		for _, part := range c.slices[:n] {
+			part.committed = true
+			if part.growing {
+				f.commitcond.Broadcast()
+			}
 		}
-		c.slices = c.slices[1:]
+		c.slices = c.slices[n:]
 	}
 	f.freeChunk(c)
 	f.Unlock()
@@ -296,9 +350,53 @@ func (f *fileWriter) freeChunk(c *chunkWriter) {
 	}
 }
 
+func (s *sliceWriter) end() uint32 {
+	if len(s.parts) == 0 {
+		return s.off + s.slen
+	}
+	last := s.parts[len(s.parts)-1]
+	return last.Pos + last.Len
+}
+
+// Append only to the mutable tail. No data is read for the holes between
+// writes. A single Finish uploads the object before any mapping is visible.
+func (s *sliceWriter) pack(ctx meta.Context, pos uint32, data []byte) (bool, syscall.Errno) {
+	end := s.end()
+	size := uint32(len(data))
+	if s.freezed || s.growing || s.dep != nil || pos < end || (pos == end && len(s.parts) == 0) ||
+		len(s.parts) >= maxBatchWrites || s.slen+size > min(maxBatchBytes, uint32(s.chunk.file.w.blockSize)) {
+		return false, 0
+	}
+	base := s.slen
+	if err := s.write(ctx, base, data); err != 0 {
+		return true, err
+	}
+	if len(s.parts) == 0 {
+		s.parts = append(s.parts, meta.SliceWrite{Pos: s.off, Slice: meta.Slice{Len: base}})
+	}
+	if pos == end {
+		s.parts[len(s.parts)-1].Len += size
+	} else {
+		s.parts = append(s.parts, meta.SliceWrite{Pos: pos, Slice: meta.Slice{Off: base, Len: size}})
+	}
+	return true, 0
+}
+
 // protected by file
 func (f *fileWriter) writeChunk(ctx meta.Context, indx uint32, off uint32, data []byte) syscall.Errno {
 	c := f.findChunk(indx)
+	if f.w.pack && len(c.slices) > 0 {
+		last := c.slices[len(c.slices)-1]
+		if uint64(indx)*meta.ChunkSize+uint64(off)+uint64(len(data)) <= f.length {
+			if ok, err := last.pack(ctx, off, data); ok {
+				return err
+			}
+		}
+		if len(last.parts) > 0 && !last.freezed {
+			last.freezed = true
+			go last.flushData()
+		}
+	}
 	s := c.findWritableSlice(off, uint32(len(data)))
 	if s == nil {
 		s = &sliceWriter{
@@ -481,6 +579,8 @@ func (f *fileWriter) Truncate(length uint64) {
 type dataWriter struct {
 	sync.Mutex
 	m          meta.Meta
+	batch      meta.BatchWriter
+	pack       bool
 	store      chunk.ChunkStore
 	conf       *Config
 	reader     DataReader
@@ -500,6 +600,12 @@ func NewDataWriter(conf *Config, m meta.Meta, store chunk.ChunkStore, reader Dat
 		bufferSize: int64(conf.Chunk.BufferSize),
 		files:      make(map[Ino]*fileWriter),
 		maxRetries: uint32(conf.Meta.Retries),
+	}
+	// Experimental and opt-in. A change log requires individual events.
+	mode := os.Getenv("JFS_EXPERIMENTAL_WRITE_BATCH")
+	if (mode == "meta" || mode == "pack") && m.Name() == "postgres" && !conf.Format.ChangeLog && !conf.Chunk.Writeback {
+		w.batch, _ = m.(meta.BatchWriter)
+		w.pack = mode == "pack" && w.batch != nil
 	}
 	go w.flushAll()
 	return w

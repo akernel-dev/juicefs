@@ -35,6 +35,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
+	dto "github.com/prometheus/client_model/go"
 	"xorm.io/xorm"
 	xormlog "xorm.io/xorm/log"
 )
@@ -855,4 +856,208 @@ func TestGetCustomConfig(t *testing.T) {
 		t.Fatalf("getCustomConfig error: expect found but not")
 	}
 
+}
+
+func batchTestDB(t *testing.T) *dbMeta {
+	t.Helper()
+	t.Setenv("JFS_EXPERIMENTAL_WRITE_BATCH", "pack")
+	engine, addr := "sqlite3", path.Join(t.TempDir(), "batch.db")
+	if dsn := os.Getenv("JFS_BATCH_TEST_POSTGRES"); dsn != "" {
+		base, query, _ := strings.Cut(dsn, "?")
+		q, err := url.ParseQuery(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.Set("table_prefix", q.Get("table_prefix")+strings.ToLower(t.Name()))
+		engine, addr = "postgres", base+"?"+q.Encode()
+	}
+	client, err := newSQLMeta(engine, addr, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := client.(*dbMeta)
+	t.Cleanup(func() { _ = m.Shutdown() })
+	if err := m.Init(testFormat(), false); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestSQLSliceBatch(t *testing.T) {
+	m := batchTestDB(t)
+	ctx := Background()
+	var src, dst Ino
+	for name, file := range map[string]*Ino{"source": &src, "target": &dst} {
+		if st := m.Mknod(ctx, RootInode, name, TypeFile, 0644, 0, 0, "", file, nil); st != 0 {
+			t.Fatal(st)
+		}
+	}
+	var a, b uint64
+	for _, id := range []*uint64{&a, &b} {
+		if st := m.NewSlice(ctx, id); st != 0 {
+			t.Fatal(st)
+		}
+	}
+	writes := []SliceWrite{
+		{0, Slice{a, 8, 0, 4}},
+		{12, Slice{b, 4, 0, 4}},
+		{20, Slice{a, 8, 4, 4}}, // non-adjacent references to the same object
+	}
+	if st := m.WriteBatch(ctx, src, 0, writes, time.Now()); st != 0 {
+		t.Fatal(st)
+	}
+	// A duplicate ID forces failure after appending the mappings. A retry
+	// must not leave a second set of mappings or increment existing refs.
+	if st := m.WriteBatch(ctx, src, 0, writes, time.Now()); st == 0 {
+		t.Fatal("duplicate insert accepted")
+	}
+	if raw, st := m.doRead(ctx, src, 0); st != 0 || len(raw) != 3 || raw[2].off != 4 || raw[1].pos != 12 {
+		t.Fatalf("invalid raw mappings: %v, %v", raw, st)
+	}
+	check := func(n int) {
+		t.Helper()
+		if x, y := sqlSliceRefCount(t, m, a, 8), sqlSliceRefCount(t, m, b, 4); x != 2*n || y != n {
+			t.Fatalf("expected %d copies, got refs %d and %d", n, x, y)
+		}
+	}
+	check(1)
+	var copied, length uint64
+	if st := m.CopyFileRange(ctx, src, 0, dst, 0, 24, 0, &copied, &length); st != 0 || copied != 24 || length != 24 {
+		t.Fatalf("copy: %v, %d, %d", st, copied, length)
+	}
+	check(2)
+	if err := m.deleteChunk(src, 0); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	raw, st := m.doRead(ctx, dst, 0)
+	read := buildSlice(raw)
+	if st != 0 || len(read) != 5 || read[1].Id != 0 || read[2] != writes[1].Slice || read[4] != writes[2].Slice {
+		t.Fatalf("read after deletion: %v, %v", read, st)
+	}
+	m.conf.MaxDeletes = 0 // inspect counts before physical deletion
+	if err := m.deleteChunk(dst, 0); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+}
+
+// Exercise the reference delta for repeated IDs, holes, a copy batch
+// boundary, and a mapping that spans two destination chunks.
+func TestSQLCopyBatch(t *testing.T) {
+	m := batchTestDB(t)
+	ctx := Background()
+	var src, dst Ino
+	for name, file := range map[string]*Ino{"src": &src, "dst": &dst} {
+		if st := m.Mknod(ctx, RootInode, name, TypeFile, 0644, 0, 0, "", file, nil); st != 0 {
+			t.Fatal(st)
+		}
+	}
+	var id uint64
+	if st := m.NewSlice(ctx, &id); st != 0 {
+		t.Fatal(st)
+	}
+	const n = 160
+	var w []SliceWrite
+	for i := uint32(0); i < n; i++ {
+		w = append(w, SliceWrite{i * 8, Slice{id, n * 4, i * 4, 4}})
+	}
+	if st := m.WriteBatch(ctx, src, 0, w, time.Now()); st != 0 {
+		t.Fatal(st)
+	}
+	var copied, length uint64
+	const size = n*8 - 4
+	if st := m.CopyFileRange(ctx, src, 0, dst, ChunkSize-2, size, 0, &copied, &length); st != 0 || copied != size || length != ChunkSize-2+size {
+		t.Fatalf("copy: %v, %d, %d", st, copied, length)
+	}
+	if got := sqlSliceRefCount(t, m, id, n*4); got != 2*n+1 {
+		t.Fatalf("refs=%d", got)
+	}
+	raw, st := m.doRead(ctx, dst, 1)
+	if st != 0 || len(raw) != n*2-1 || raw[0].off != 2 || raw[0].len != 2 || raw[len(raw)-1].off != (n-1)*4 {
+		t.Fatalf("incorrect second chunk: %v, %d slices", st, len(raw))
+	}
+}
+
+// Distinct source inodes can refer to the same objects in opposite order.
+// The two halves must not be locked independently at the 256-mapping boundary.
+func TestSQLCopyRefOrder(t *testing.T) {
+	if os.Getenv("JFS_BATCH_TEST_POSTGRES") == "" {
+		t.Skip("requires an isolated PostgreSQL database")
+	}
+	m := batchTestDB(t)
+	ctx := Background()
+	file := func(name string) Ino {
+		t.Helper()
+		var ino Ino
+		if st := m.Mknod(ctx, RootInode, name, TypeFile, 0644, 0, 0, "", &ino, nil); st != 0 {
+			t.Fatal(st)
+		}
+		return ino
+	}
+	const n = 512
+	root := file("root")
+	writes := make([]SliceWrite, n)
+	for i := range writes {
+		var id uint64
+		if st := m.NewSlice(ctx, &id); st != 0 {
+			t.Fatal(st)
+		}
+		writes[i] = SliceWrite{uint32(i), Slice{id, 1, 0, 1}}
+	}
+	if st := m.WriteBatch(ctx, root, 0, writes, time.Now()); st != 0 {
+		t.Fatal(st)
+	}
+	copyRange := func(from Ino, in uint64, to Ino, out, size uint64) {
+		var copied uint64
+		if st := m.CopyFileRange(ctx, from, in, to, out, size, 0, &copied, nil); st != 0 || copied != size {
+			t.Errorf("copied %d of %d: %v", copied, size, st)
+		}
+	}
+	var src, dst [4]Ino
+	for i := range src {
+		src[i], dst[i] = file(fmt.Sprintf("src%d", i)), file(fmt.Sprintf("dst%d", i))
+		for j := 0; j < 2; j++ {
+			copyRange(root, uint64((i+j)%2)*(n/2), src[i], uint64(j)*(n/2), n/2)
+		}
+	}
+	const rounds = 3
+	for range rounds {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range src {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				copyRange(src[i], 0, dst[i], 0, n)
+			}()
+		}
+		close(start)
+		wg.Wait()
+	}
+	// Successful retries would otherwise hide deadlocks.
+	var metric dto.Metric
+	if err := m.txRestart.WithLabelValues("CopyFileRange").Write(&metric); err != nil {
+		t.Fatal(err)
+	}
+	if retries := metric.GetCounter().GetValue(); retries != 0 {
+		t.Errorf("CopyFileRange retried %g times", retries)
+	}
+	for i, ino := range dst {
+		raw, st := m.doRead(ctx, ino, 0)
+		if st != 0 || len(raw) != rounds*n {
+			t.Fatalf("destination %d: %d mappings, %v", i, len(raw), st)
+		}
+		for j, r := range raw {
+			if r.id != writes[(i*n/2+j)%n].Id || r.pos != uint32(j%n) {
+				t.Fatalf("destination %d: incorrect mapping %d", i, j)
+			}
+		}
+	}
+	for _, w := range writes {
+		if got := sqlSliceRefCount(t, m, w.Id, w.Size); got != 1+len(src)+rounds*len(dst) {
+			t.Fatalf("object %d has %d references", w.Id, got)
+		}
+	}
 }

@@ -2270,6 +2270,12 @@ func (m *baseMeta) Close(ctx Context, inode Ino) syscall.Errno {
 }
 
 func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time) syscall.Errno {
+	return m.commitWrite(ctx, inode, indx, 1, func(count *int, delta *dirStat, attr *Attr) syscall.Errno {
+		return m.en.doWrite(ctx, inode, indx, off, slice, mtime, count, delta, attr)
+	})
+}
+
+func (m *baseMeta) commitWrite(ctx Context, inode Ino, indx uint32, added int, commit func(*int, *dirStat, *Attr) syscall.Errno) syscall.Errno {
 	defer m.timeit("Write", time.Now())
 	f := m.of.find(inode)
 	if f != nil {
@@ -2280,11 +2286,12 @@ func (m *baseMeta) Write(ctx Context, inode Ino, indx uint32, off uint32, slice 
 	var numSlices int
 	var delta dirStat
 	var attr Attr
-	st := m.en.doWrite(ctx, inode, indx, off, slice, mtime, &numSlices, &delta, &attr)
+	st := commit(&numSlices, &delta, &attr)
 	if st == 0 {
 		m.updateParentStat(ctx, inode, attr.Parent, attr.Nlink, delta.length, delta.space)
 		m.updateUserGroupStat(ctx, attr.Uid, attr.Gid, delta.space, 0)
-		if numSlices%100 == 99 || numSlices > 350 {
+		// A batch can cross a compaction boundary without landing on it.
+		if numSlices > 350 || (numSlices > 0 && (numSlices+1)%100 < added) {
 			if numSlices < maxSlices {
 				go m.compactChunk(inode, indx, false, false, int(attr.Tier))
 			} else {
