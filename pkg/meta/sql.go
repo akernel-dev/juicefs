@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -3599,6 +3600,50 @@ func (m *dbMeta) doList(ctx Context, inode Ino) ([]*slice, syscall.Errno) {
 }
 
 func (m *dbMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice Slice, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno {
+	return m.writeSlices(ctx, inode, indx, []SliceWrite{{off, slice}}, mtime, numSlices, delta, attr)
+}
+
+// WriteBatch uses the ordinary slice encoding and reference rules. A packed
+// object gets one reference per mapping, just as in CopyFileRange.
+func (m *dbMeta) WriteBatch(ctx Context, inode Ino, indx uint32, writes []SliceWrite, mtime time.Time) syscall.Errno {
+	if m.getFormat().ChangeLog {
+		return syscall.ENOTSUP
+	}
+	if len(writes) == 0 {
+		return syscall.EINVAL
+	}
+	var end uint32
+	for _, w := range writes {
+		if w.Id == 0 || w.Len == 0 || w.Pos < end || w.Pos >= ChunkSize || w.Len > ChunkSize-w.Pos ||
+			w.Off >= w.Size || w.Len > w.Size-w.Off {
+			return syscall.EINVAL
+		}
+		end = w.Pos + w.Len
+	}
+	return m.commitWrite(ctx, inode, indx, len(writes), func(count *int, delta *dirStat, attr *Attr) syscall.Errno {
+		return m.writeSlices(ctx, inode, indx, writes, mtime, count, delta, attr)
+	})
+}
+
+func (m *dbMeta) writeSlices(ctx Context, inode Ino, indx uint32, writes []SliceWrite, mtime time.Time, numSlices *int, delta *dirStat, attr *Attr) syscall.Errno {
+	last := writes[len(writes)-1]
+	buf := make([]byte, 0, len(writes)*sliceBytes)
+	// Preserve logical mapping order, even if a later mapping reuses an
+	// object after another ID intervenes. Insert each new reference row once.
+	refs := make([]sliceRef, 0, len(writes))
+	index := make(map[uint64]int)
+	for _, w := range writes {
+		buf = append(buf, marshalSlice(w.Pos, w.Id, w.Size, w.Off, w.Len)...)
+		if i, ok := index[w.Id]; ok {
+			if refs[i].Size != w.Size {
+				return syscall.EINVAL
+			}
+			refs[i].Refs++
+		} else {
+			index[w.Id] = len(refs)
+			refs = append(refs, sliceRef{w.Id, w.Size, 1})
+		}
+	}
 	return errno(m.txn(func(s *xorm.Session) error {
 		*delta = dirStat{}
 		nodeAttr := node{Inode: inode}
@@ -3612,7 +3657,7 @@ func (m *dbMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice 
 		if nodeAttr.Type != TypeFile {
 			return syscall.EPERM
 		}
-		newleng := uint64(indx)*ChunkSize + uint64(off) + uint64(slice.Len)
+		newleng := uint64(indx)*ChunkSize + uint64(last.Pos) + uint64(last.Len)
 		if newleng > nodeAttr.Length {
 			delta.length = int64(newleng - nodeAttr.Length)
 			delta.space = align4K(newleng) - align4K(nodeAttr.Length)
@@ -3626,25 +3671,74 @@ func (m *dbMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice 
 		nodeAttr.setCtime(now)
 		m.parseAttr(&nodeAttr, attr)
 
-		buf := marshalSlice(off, slice.Id, slice.Size, slice.Off, slice.Len)
 		var insert bool // no compaction check for the first slice
 		if err = m.upsertSlice(s, inode, indx, buf, &insert); err != nil {
 			return err
 		}
-		if err = mustInsert(s, sliceRef{slice.Id, slice.Size, 1}); err != nil {
+		if len(refs) == 1 {
+			if err = mustInsert(s, refs[0]); err != nil {
+				return err
+			}
+		} else if n, err := s.Insert(&refs); err != nil {
 			return err
+		} else if int(n) != len(refs) {
+			return fmt.Errorf("inserted %d of %d slice references", n, len(refs))
 		}
 		_, err = s.Cols("length", "mtime", "ctime", "mtimensec", "ctimensec").Update(&nodeAttr, &node{Inode: inode})
-		if err == nil && !insert {
+		if err == nil && !insert && len(writes) == 1 {
 			ck := chunk{Inode: inode, Indx: indx}
 			_, _ = s.MustCols("indx").Get(&ck)
 			*numSlices = len(ck.Slices) / sliceBytes
+		} else if err == nil && !insert {
+			var size int
+			ok, e := s.Table(new(chunk)).Select("length(slices)").Where("inode = ? AND indx = ?", inode, indx).Get(&size)
+			if e != nil {
+				return e
+			}
+			if !ok {
+				return syscall.EIO
+			}
+			*numSlices = size / sliceBytes
 		}
 		if err == nil {
-			m.genLog(ctx, s, now, "WRITE(%d,%d,%d,%d,%d,%d,%d):%d", inode, indx, off, slice.Id, slice.Len, attr.Mtime, attr.Mtimensec, *numSlices)
+			m.genLog(ctx, s, now, "WRITE(%d,%d,%d,%d,%d,%d,%d):%d", inode, indx, last.Pos, last.Id, last.Len, attr.Mtime, attr.Mtimensec, *numSlices)
 		}
 		return err
 	}, inode))
+}
+
+// A copy may span several mapping batches or destination chunks. Order the
+// IDs across the whole transaction, then lock each batch in that order.
+// Sorting the VALUES list alone does not constrain PostgreSQL's join plan.
+func (m *dbMeta) addCopyRefs(s *xorm.Session, counts map[uint64]sliceRef) error {
+	for ids := range slices.Chunk(slices.Sorted(maps.Keys(counts)), 256) {
+		values := strings.TrimSuffix(strings.Repeat("(?::bigint,?::integer,?::integer),", len(ids)), ",")
+		query := fmt.Sprintf(`WITH locked AS (
+			SELECT r.chunkid, b.n FROM %schunk_ref r
+			JOIN (VALUES %s) b(id, sz, n) ON r.chunkid = b.id AND r.size = b.sz
+			ORDER BY r.chunkid FOR NO KEY UPDATE OF r
+		)
+		UPDATE %schunk_ref r SET refs = r.refs + locked.n
+		FROM locked WHERE r.chunkid = locked.chunkid`, m.tablePrefix, values, m.tablePrefix)
+		args := make([]interface{}, 1, 1+3*len(ids))
+		args[0] = query
+		for _, id := range ids {
+			r := counts[id]
+			args = append(args, id, r.Size, r.Refs)
+		}
+		res, err := s.Exec(args...)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != int64(len(ids)) {
+			return syscall.EIO
+		}
+	}
+	return nil
 }
 
 func (m *dbMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, offOut uint64, size uint64, flags uint32, copied, outLength *uint64) syscall.Errno {
@@ -3714,15 +3808,48 @@ func (m *dbMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, off
 			}
 		}
 
-		ses := s
-		updateSlices := func(indx uint32, buf []byte, id uint64, size uint32) error {
-			if err := m.appendSlice(ses, fout, indx, buf); err != nil {
-				return err
+		// Group consecutive mappings for one target chunk. The new
+		// mappings and all reference counts stay in the copy transaction.
+		mode := os.Getenv("JFS_EXPERIMENTAL_WRITE_BATCH")
+		group := m.Name() == "postgres" && (mode == "meta" || mode == "pack")
+		var dst uint32
+		var pending []byte
+		var refs map[uint64]sliceRef
+		if group {
+			refs = make(map[uint64]sliceRef)
+		}
+		flush := func() error {
+			if len(pending) == 0 {
+				return nil
 			}
-			if id > 0 {
-				if _, err := ses.Exec(m.sqlConv("update chunk_ref set refs=refs+1 where chunkid = ? AND size = ?"), id, size); err != nil {
+			err := m.appendSlice(s, fout, dst, pending)
+			pending = pending[:0]
+			return err
+		}
+		updateSlices := func(indx uint32, buf []byte, id uint64, size uint32) error {
+			if !group {
+				if err := m.appendSlice(s, fout, indx, buf); err != nil {
 					return err
 				}
+				if id > 0 {
+					_, err := s.Exec(m.sqlConv("update chunk_ref set refs=refs+1 where chunkid = ? AND size = ?"), id, size)
+					return err
+				}
+				return nil
+			}
+			if dst != indx || len(pending) == 256*sliceBytes {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+			dst = indx
+			pending = append(pending, buf...)
+			if id > 0 {
+				r := refs[id]
+				if r.Refs != 0 && r.Size != size {
+					return syscall.EIO
+				}
+				refs[id] = sliceRef{id, size, r.Refs + 1}
 			}
 			return nil
 		}
@@ -3765,6 +3892,14 @@ func (m *dbMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, off
 						}
 					}
 				}
+			}
+		}
+		if err := flush(); err != nil {
+			return err
+		}
+		if group {
+			if err := m.addCopyRefs(s, refs); err != nil {
+				return err
 			}
 		}
 		if _, err := s.Cols("length", "mtime", "ctime", "mtimensec", "ctimensec").Update(&nout, &node{Inode: fout}); err != nil {

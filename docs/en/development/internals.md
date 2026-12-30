@@ -241,6 +241,17 @@ sliceId, size -> refs
 
 Since the reference count of most Slices is 1, to reduce the number of related entries in the database, the actual value minus 1 is used as the stored count value in Redis and TKV. In this way, most of the Slices have a refs value of 0, and there is no need to create related entries in the database.
 
+##### Experimental write batching for PostgreSQL
+
+Set `JFS_EXPERIMENTAL_WRITE_BATCH` when starting a client to enable write batching. It is disabled by default.
+
+- `meta` commits a group of completed uploads in order when they overwrite non-overlapping ranges at increasing offsets in one Chunk.
+- `pack` can also upload scattered overwrites as one object. Each range retains its own file position, object offset and length. Packing uses only bytes supplied by the writes and never reads the old data in the gaps.
+
+Each group is limited to 32 ranges and 256 KiB. A packed object must also fit in one block. The client skips these overwrite optimizations when ChangeLog or client writeback is enabled.
+
+Both modes batch the mappings produced by `CopyFileRange` on PostgreSQL. Within each copy transaction, the client locks and updates reference counts in ascending Slice ID order. Each statement handles up to 256 mappings or 256 reference counts. The Slice format stays the same. Unset the variable and restart the client to disable batching.
+
 #### Symlink
 
 Records the location of the softlink file, as follows

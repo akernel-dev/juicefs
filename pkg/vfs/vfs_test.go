@@ -1479,3 +1479,120 @@ func testReaddir(t *testing.T, metaUri string, dirNum int, offset int) {
 	entriesTwo := readAll(ctx, parent, fh, offset)
 	require.True(t, reflect.DeepEqual(entriesOne, entriesTwo))
 }
+
+func TestWriteBatchPrefix(t *testing.T) {
+	makeChunk := func() *chunkWriter {
+		c := &chunkWriter{}
+		for i := 0; i < 40; i++ {
+			c.slices = append(c.slices, &sliceWriter{done: true, off: uint32(i * 16384), slen: 8192})
+		}
+		return c
+	}
+	require.Len(t, makeChunk().readyBatch(), 32)
+	for _, stop := range []func(*sliceWriter){
+		func(s *sliceWriter) { s.done = false },
+		func(s *sliceWriter) { s.err = syscall.EIO },
+		func(s *sliceWriter) { s.off = 4096 },
+		func(s *sliceWriter) { s.growing = true },
+		func(s *sliceWriter) { s.dep = &sliceWriter{} },
+		func(s *sliceWriter) { s.slen = 256 << 10 },
+	} {
+		c := makeChunk()
+		stop(c.slices[2])
+		require.Len(t, c.readyBatch(), 2)
+	}
+}
+
+func TestPackedWrites(t *testing.T) {
+	v, _ := createTestVFS(nil, "sqlite3://"+t.TempDir()+"/sparse.db")
+	defer v.Meta.Shutdown()
+	w := v.writer.(*dataWriter)
+	w.batch = v.Meta.(meta.BatchWriter)
+	w.pack = true
+	ctx := NewLogContext(meta.Background())
+	file, fh, e := v.Create(ctx, 1, "sparse", 0644, 0, syscall.O_RDWR)
+	require.Zero(t, e)
+	ino := file.Inode
+	want := make([]byte, 1<<20)
+	rand.New(rand.NewSource(15)).Read(want)
+	require.Zero(t, v.Write(ctx, ino, want, 0, fh))
+	require.Zero(t, v.Fsync(ctx, ino, 0, fh))
+	write := func(at, size int, value byte) {
+		for i := range want[at : at+size] {
+			want[at+i] = value
+		}
+		require.Zero(t, v.Write(ctx, ino, want[at:at+size], uint64(at), fh))
+	}
+	write(100, 4096, 1)
+	write(8192, 4096, 2)
+	write(12288, 512, 3)
+	require.Zero(t, v.Fsync(ctx, ino, 0, fh))
+	var ss []meta.Slice
+	require.Zero(t, v.Meta.Read(ctx, ino, 0, &ss))
+	require.Len(t, ss, 5)
+	require.Equal(t, ss[1].Id, ss[3].Id)
+	require.Equal(t, uint32(4096), ss[3].Off)
+	require.Equal(t, uint32(8704), ss[3].Size)
+	v.Meta.OnMsg(meta.DeleteSlice, func(args ...interface{}) error {
+		return v.Store.Remove(args[0].(uint64), int(args[1].(uint32)))
+	})
+	v.Meta.OnMsg(meta.CompactChunk, func(args ...interface{}) error {
+		return Compact(*v.Conf.Chunk, v.Store, args[0].([]meta.Slice), args[1].(uint64), args[2].(uint8))
+	})
+	for i := 0; i < 95; i++ {
+		write(i*8192, 4096, byte(i))
+	}
+	write(1024, 12288, 9) // backwards, overlaps two writes and the gap
+	write(1<<19, 1<<19, 42)
+	require.Zero(t, v.Fsync(ctx, ino, 0, fh))
+	require.Zero(t, v.Meta.Compact(ctx, ino, 1, func() {}, func() {}))
+	ss = nil
+	require.Zero(t, v.Meta.Read(ctx, ino, 0, &ss))
+	require.Len(t, ss, 1)
+	buf := make([]byte, len(want))
+	n, e := v.Read(ctx, ino, buf, 0, fh)
+	require.Zero(t, e)
+	require.Equal(t, len(want), n)
+	if !slices.Equal(buf, want) {
+		t.Fatal("data or untouched bytes changed")
+	}
+	require.Zero(t, v.Flush(ctx, ino, fh, 0))
+}
+
+type lostBatchReply struct {
+	meta.BatchWriter
+	calls int
+}
+
+func (b *lostBatchReply) WriteBatch(ctx meta.Context, ino Ino, indx uint32, writes []meta.SliceWrite, mtime time.Time) syscall.Errno {
+	b.calls++
+	if st := b.BatchWriter.WriteBatch(ctx, ino, indx, writes, mtime); st != 0 {
+		return st
+	}
+	return syscall.EIO
+}
+
+func TestWriteBatchLostReply(t *testing.T) {
+	v, _ := createTestVFS(nil, "sqlite3://"+t.TempDir()+"/reply.db")
+	defer v.Meta.Shutdown()
+	w := v.writer.(*dataWriter)
+	b := &lostBatchReply{BatchWriter: v.Meta.(meta.BatchWriter)}
+	w.batch, w.pack = b, true
+	ctx := NewLogContext(meta.Background())
+	file, fh, st := v.Create(ctx, 1, "reply", 0644, 0, syscall.O_RDWR)
+	require.Zero(t, st)
+	ino := file.Inode
+	require.Zero(t, v.Truncate(ctx, ino, 4096, fh, &meta.Attr{}))
+	require.Zero(t, v.Write(ctx, ino, []byte("hi"), 0, fh))
+	require.Zero(t, v.Write(ctx, ino, []byte("ok"), 10, fh))
+	require.Equal(t, syscall.EIO, v.Fsync(ctx, ino, 0, fh))
+	require.Equal(t, 1, b.calls)
+	var ss []meta.Slice
+	require.Zero(t, v.Meta.Read(ctx, ino, 0, &ss))
+	require.Len(t, ss, 4) // includes the trailing hole left by Truncate
+	require.Equal(t, ss[0].Id, ss[2].Id)
+	page := chunk.NewPage(make([]byte, 4))
+	defer page.Release()
+	require.NoError(t, readSlice(v.Store, &ss[0], page, 0))
+	require.Equal(t, "hiok", string(page.Data))
+}

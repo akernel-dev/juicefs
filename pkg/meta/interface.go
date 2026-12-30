@@ -346,6 +346,18 @@ type Slice struct {
 	Len  uint32
 }
 
+// SliceWrite maps part of a newly uploaded object at Pos within one chunk.
+type SliceWrite struct {
+	Pos uint32
+	Slice
+}
+
+// BatchWriter atomically appends ordered, non-overlapping mappings in a
+// single chunk. Callers must not replay individual writes on an error.
+type BatchWriter interface {
+	WriteBatch(ctx Context, inode Ino, indx uint32, writes []SliceWrite, mtime time.Time) syscall.Errno
+}
+
 // Summary represents the total number of files/directories and
 // total length of all files inside a directory.
 type Summary struct {
