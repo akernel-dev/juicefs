@@ -373,11 +373,15 @@ func (m *baseMeta) syncQuotaMaps(existing map[uint64]*Quota, loaded map[uint64]*
 	}
 }
 
-func (m *baseMeta) getDirParent(ctx Context, inode Ino) (Ino, syscall.Errno) {
+func (m *baseMeta) cachedDirParent(inode Ino) (Ino, bool) {
 	m.parentMu.Lock()
 	parent, ok := m.dirParents[inode]
 	m.parentMu.Unlock()
-	if ok {
+	return parent, ok
+}
+
+func (m *baseMeta) getDirParent(ctx Context, inode Ino) (Ino, syscall.Errno) {
+	if parent, ok := m.cachedDirParent(inode); ok {
 		return parent, 0
 	}
 	logger.Debugf("Get directory parent of inode %d: cache miss", inode)
@@ -413,8 +417,12 @@ func (m *baseMeta) getQuotaParent(ctx Context, inode Ino) (Ino, *Quota) {
 }
 
 func (m *baseMeta) checkDirQuota(ctx Context, inode Ino, space, inodes int64) bool {
+	return m.dirQuotaError(ctx, inode, space, inodes, nil) != nil
+}
+
+func (m *baseMeta) dirQuotaError(ctx Context, inode Ino, space, inodes int64, lookup func(Ino) (Ino, error)) error {
 	if m.replay.Load() != nil || !m.getFormat().DirStats {
-		return false
+		return nil
 	}
 	var q *Quota
 	var st syscall.Errno
@@ -423,10 +431,18 @@ func (m *baseMeta) checkDirQuota(ctx Context, inode Ino, space, inodes int64) bo
 		q = m.dirQuotas[uint64(inode)]
 		m.quotaMu.RUnlock()
 		if q != nil && q.check(space, inodes) {
-			return true
+			return syscall.EDQUOT
 		}
 		if inode <= RootInode {
 			break
+		}
+		if lookup != nil {
+			parent, err := lookup(inode)
+			if err != nil {
+				return err
+			}
+			inode = parent
+			continue
 		}
 		lastInode := inode
 		if inode, st = m.getDirParent(ctx, inode); st != 0 {
@@ -434,7 +450,7 @@ func (m *baseMeta) checkDirQuota(ctx Context, inode Ino, space, inodes int64) bo
 			break
 		}
 	}
-	return false
+	return nil
 }
 
 func (m *baseMeta) checkUserQuota(ctx Context, uid uint64, space, inodes int64) bool {
