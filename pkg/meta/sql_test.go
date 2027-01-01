@@ -35,6 +35,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	aclAPI "github.com/juicedata/juicefs/pkg/acl"
+	"github.com/stretchr/testify/require"
 	"xorm.io/xorm"
 	xormlog "xorm.io/xorm/log"
 )
@@ -173,6 +174,116 @@ func TestSQLQueryBatch(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSQLWriteQuotaColdAncestor(t *testing.T) {
+	raw, err := newSQLMeta("sqlite3", path.Join(t.TempDir(), "quota.db"), testConfig())
+	require.NoError(t, err)
+	m := raw.(*dbMeta)
+	t.Cleanup(func() { _ = m.Shutdown() })
+	require.NoError(t, m.Init(testFormat(), false))
+
+	ctx := Background()
+	var ancestor, parent, src, dst Ino
+	require.Zero(t, m.Mkdir(ctx, RootInode, "ancestor", 0755, 0, 0, &ancestor, nil))
+	require.Zero(t, m.Mkdir(ctx, ancestor, "parent", 0755, 0, 0, &parent, nil))
+	require.Zero(t, m.Mknod(ctx, RootInode, "src", TypeFile, 0644, 0, 0, "", &src, nil))
+	require.Zero(t, m.Truncate(ctx, src, 0, 8192, nil, false))
+	require.Zero(t, m.Mknod(ctx, parent, "dst", TypeFile, 0644, 0, 0, "", &dst, nil))
+	m.dirQuotas[uint64(ancestor)] = &Quota{MaxSpace: 1}
+
+	// Keep a spare connection so a regression is observable without hanging.
+	db := m.db.DB().DB
+	db.SetMaxOpenConns(2)
+	for _, links := range []string{"single", "hardlink"} {
+		if links == "hardlink" {
+			require.Zero(t, m.Link(ctx, dst, RootInode, "link", &Attr{}))
+		}
+		for name, write := range map[string]func() syscall.Errno{
+			"truncate": func() syscall.Errno { return m.Truncate(ctx, dst, 0, 8192, nil, false) },
+			"allocate": func() syscall.Errno { return m.Fallocate(ctx, dst, 0, 0, 8192, nil) },
+			"write": func() syscall.Errno {
+				return m.Write(ctx, dst, 0, 0, Slice{Id: 1, Size: 8192, Len: 8192}, time.Now())
+			},
+			"copy": func() syscall.Errno { return m.CopyFileRange(ctx, src, 0, dst, 0, 8192, 0, nil, nil) },
+		} {
+			t.Run(links+"/"+name, func(t *testing.T) {
+				delete(m.dirParents, parent)
+				db.SetMaxIdleConns(1)
+				db.SetMaxIdleConns(2)
+				require.Equal(t, syscall.EDQUOT, write())
+				require.Equal(t, 1, db.Stats().OpenConnections, "quota check borrowed a second connection")
+			})
+		}
+	}
+	var attr Attr
+	require.Zero(t, m.GetAttr(ctx, dst, &attr))
+	require.Zero(t, attr.Length)
+}
+
+func TestPostgreSQLClientQuotaFullPool(t *testing.T) {
+	if os.Getenv("SKIP_NON_CORE") == "true" {
+		t.Skip("skip non-core test")
+	}
+	dsn := fmt.Sprintf("localhost:5432/test?sslmode=disable&table_prefix=quota%d", time.Now().UnixNano())
+	raw, err := newSQLMeta("postgres", dsn, testConfig())
+	require.NoError(t, err)
+	m := raw.(*dbMeta)
+	t.Cleanup(func() { _ = m.Shutdown() })
+	require.NoError(t, m.Init(testFormat(), false))
+	t.Cleanup(func() { _ = m.Reset() })
+
+	ctx := Background()
+	var probe Ino
+	require.Zero(t, m.Mknod(ctx, RootInode, "probe", TypeFile, 0644, 0, 0, "", &probe, nil))
+	var files, dirs [4]Ino
+	for i := range files {
+		require.Zero(t, m.Mkdir(ctx, RootInode, fmt.Sprint("d", i), 0755, 0, 0, &dirs[i], nil))
+		require.Zero(t, m.Mknod(ctx, RootInode, fmt.Sprint("f", i), TypeFile, 0644, 0, 0, "", &files[i], nil))
+		require.Zero(t, m.Link(ctx, files[i], dirs[i], "link", &Attr{}))
+		delete(m.dirParents, dirs[i])
+	}
+
+	db := m.db.DB().DB
+	db.SetMaxOpenConns(len(files))
+	done := make(chan syscall.Errno, len(files)+1)
+	var got Ino
+	// Stop each writer at the parent cache until an unrelated lookup is queued.
+	func() {
+		m.parentMu.Lock()
+		defer m.parentMu.Unlock()
+		for _, ino := range files {
+			go func() { done <- m.Truncate(ctx, ino, 0, 8192, nil, false) }()
+		}
+		require.Eventually(t, func() bool { return db.Stats().InUse == len(files) }, 5*time.Second, time.Millisecond)
+		before := db.Stats().WaitCount
+		go func() { done <- m.Lookup(ctx, RootInode, "probe", &got, &Attr{}, false) }()
+		require.Eventually(t, func() bool { return db.Stats().WaitCount > before }, 5*time.Second, time.Millisecond)
+	}()
+	timeout := time.After(5 * time.Second)
+	for i := 0; i <= len(files); {
+		select {
+		case st := <-done:
+			require.Zero(t, st)
+			i++
+		case <-timeout:
+			if t.Failed() {
+				t.Fatal("failed to drain the writer pool")
+			}
+			t.Errorf("pool stalled after %d operations: %+v", i, db.Stats())
+			// Wake queued borrowers so the transactions can drain before cleanup.
+			db.SetMaxOpenConns(len(files) + 1)
+			require.NoError(t, db.Ping())
+			timeout = time.After(5 * time.Second)
+		}
+	}
+	require.Equal(t, probe, got)
+	// Hard-link accounting populates the parent cache asynchronously after commit.
+	require.Eventually(t, func() bool {
+		m.parentMu.Lock()
+		defer m.parentMu.Unlock()
+		return len(m.dirParents) == len(dirs)
+	}, 5*time.Second, time.Millisecond)
 }
 
 func TestSQLiteClient(t *testing.T) {

@@ -1736,7 +1736,7 @@ func (m *dbMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint64, 
 		}
 		delta.length = int64(length) - int64(nodeAttr.Length)
 		delta.space = align4K(length) - align4K(nodeAttr.Length)
-		if err := m.checkQuota(ctx, delta.space, 0, nodeAttr.Uid, nodeAttr.Gid, m.getParents(s, inode, nodeAttr.Parent, nodeAttr.Nlink)...); err != 0 {
+		if err := m.checkWriteQuota(ctx, s, &nodeAttr, delta.space); err != nil {
 			return err
 		}
 		var zeroChunks []chunk
@@ -1818,7 +1818,7 @@ func (m *dbMeta) doFallocate(ctx Context, inode Ino, mode uint8, off uint64, siz
 		old := nodeAttr.Length
 		delta.length = int64(length) - int64(old)
 		delta.space = align4K(length) - align4K(old)
-		if err := m.checkQuota(ctx, delta.space, 0, nodeAttr.Uid, nodeAttr.Gid, m.getParents(s, inode, nodeAttr.Parent, nodeAttr.Nlink)...); err != 0 {
+		if err := m.checkWriteQuota(ctx, s, &nodeAttr, delta.space); err != nil {
 			return err
 		}
 		now := m.now().UnixNano()
@@ -3618,7 +3618,7 @@ func (m *dbMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, slice 
 			delta.space = align4K(newleng) - align4K(nodeAttr.Length)
 			nodeAttr.Length = newleng
 		}
-		if err := m.checkQuota(ctx, delta.space, 0, nodeAttr.Uid, nodeAttr.Gid, m.getParents(s, inode, nodeAttr.Parent, nodeAttr.Nlink)...); err != 0 {
+		if err := m.checkWriteQuota(ctx, s, &nodeAttr, delta.space); err != nil {
 			return err
 		}
 		now := m.now().UnixNano()
@@ -3691,7 +3691,7 @@ func (m *dbMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, off
 			newSpace = align4K(newleng) - align4K(nout.Length)
 			nout.Length = newleng
 		}
-		if err := m.checkQuota(ctx, newSpace, 0, nout.Uid, nout.Gid, m.getParents(s, fout, nout.Parent, nout.Nlink)...); err != 0 {
+		if err := m.checkWriteQuota(ctx, s, &nout, newSpace); err != nil {
 			return err
 		}
 		now := m.now().UnixNano()
@@ -3783,27 +3783,46 @@ func (m *dbMeta) CopyFileRange(ctx Context, fin Ino, offIn uint64, fout Ino, off
 	return errno(err)
 }
 
-func (m *dbMeta) getParents(s *xorm.Session, inode, parent Ino, nlink uint32) []Ino {
-	if nlink == 0 { // an open file without links belongs to no directory
+// A transaction already holds a connection. A cold directory lookup through
+// GetAttr would need a second one and could deadlock a bounded pool.
+func (m *dbMeta) checkWriteQuota(ctx Context, s *xorm.Session, n *node, space int64) error {
+	if space <= 0 || m.replay.Load() != nil {
 		return nil
 	}
-	if parent > 0 {
-		return []Ino{parent}
+	if st := m.checkQuota(ctx, space, 0, n.Uid, n.Gid); st != 0 {
+		return st
+	}
+	// An open file without links belongs to no directory.
+	if n.Nlink == 0 || !m.getFormat().DirStats {
+		return nil
+	}
+	parentOf := func(ino Ino) (Ino, error) {
+		if parent, ok := m.cachedDirParent(ino); ok {
+			return parent, nil
+		}
+		dir := node{Inode: ino}
+		found, err := s.Cols("parent").Get(&dir)
+		if err != nil {
+			return 0, err
+		}
+		if !found {
+			return 0, syscall.ENOENT
+		}
+		return dir.Parent, nil
+	}
+	if n.Parent != 0 {
+		return m.dirQuotaError(ctx, n.Parent, space, 0, parentOf)
 	}
 	var rows []edge
-	if err := s.Find(&rows, &edge{Inode: inode}); err != nil {
-		logger.Warnf("Scan edge key of inode %d: %s", inode, err)
-		return nil
+	if err := s.Distinct("parent").Find(&rows, &edge{Inode: n.Inode}); err != nil {
+		return err
 	}
-	ps := make(map[Ino]struct{})
 	for _, row := range rows {
-		ps[row.Parent] = struct{}{}
+		if err := m.dirQuotaError(ctx, row.Parent, space, 0, parentOf); err != nil {
+			return err
+		}
 	}
-	pss := make([]Ino, 0, len(ps))
-	for p := range ps {
-		pss = append(pss, p)
-	}
-	return pss
+	return nil
 }
 
 func (m *dbMeta) doGetParents(ctx Context, inode Ino) map[Ino]int {
